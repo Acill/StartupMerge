@@ -49,7 +49,8 @@ Features
     checking first that no other device is already named "Workbench:".
   - Automatically replaces hardcoded "<OldVolumeName>:" references in
     S:Startup-Sequence and S:User-Startup with "SYS:" before relabeling.
-  - Injects legacy volume assigns as needed to prevent volume requesters.
+  - Injects legacy volume assigns as needed into S:Startup-Sequence
+    and S:User-Startup to prevent volume requesters.
 
 Installation
 ------------
@@ -75,9 +76,10 @@ History
 * Automatic original system volume name detection and persistence.
 * Pre-diff volume normalization (<OldVol>: -> SYS:) so custom lines match
   cleanly and migrated lines reference SYS:.
-* Compatibility fallback assign injected into S:User-Startup (and during
-  SYS: -> Workbench relabel) ensuring legacy assigns exist for ENVARC: prefs
-  and WBStartup icon tooltypes without triggering requester popups.
+* Clean Assign EXISTS compatibility fallback injected into S:Startup-Sequence
+  (immediately after SetPatch) and S:User-Startup (and during SYS: ->
+  Workbench relabel) ensuring legacy assigns exist for ENVARC: prefs and
+  WBStartup icon tooltypes without triggering requester popups.
 
 1.0 (15.12.2026)
 * Initial Aminet release.

@@ -882,6 +882,17 @@ static void diff_one_target(const char *old_path, const char *new_path,
             break;
         }
 
+        if (sm_stristr(old_ps.blocks[i].full_text, "; --- Added by StartupMerge for legacy volume compatibility ---") != NULL ||
+            (old_ps.blocks[i].is_if_block &&
+             sm_stristr(old_ps.blocks[i].full_text, "exists") != NULL &&
+             sm_stristr(old_ps.blocks[i].full_text, "Assign") != NULL &&
+             sm_stristr(old_ps.blocks[i].full_text, "SYS:") != NULL) ||
+            (sm_stristr(old_ps.blocks[i].full_text, "Assign") != NULL &&
+             sm_stristr(old_ps.blocks[i].full_text, "EXISTS") != NULL &&
+             sm_stristr(old_ps.blocks[i].full_text, "SYS:") != NULL)) {
+            continue;
+        }
+
         if (list->old_vol_name[0] != '\0') {
             diff_full = rewrite_volume_refs_in_text(old_ps.blocks[i].full_text,
                                                     list->old_vol_name);
@@ -1054,6 +1065,16 @@ static BOOL is_loadwb_line(const char *line)
     return (sm_stricmp(cmd, "LoadWB") == 0);
 }
 
+static BOOL is_setpatch_line(const char *line)
+{
+    char cmd[128];
+    if (is_blank_or_comment(line)) {
+        return FALSE;
+    }
+    extract_base_cmd(line, cmd, sizeof(cmd));
+    return (sm_stricmp(cmd, "SetPatch") == 0);
+}
+
 static BOOL migrate_startup_sequence(const SMDiffList *list, int *out_inserted,
                                      BOOL *out_before_loadwb,
                                      char *err_buf, int err_size)
@@ -1219,114 +1240,321 @@ static BOOL migrate_user_startup(const SMDiffList *list, int *out_appended,
     return TRUE;
 }
 
-BOOL ensure_legacy_volume_assign(const char *old_vol, char *err_buf, int err_size)
+static BOOL is_legacy_compatibility_line(const char *line, const char *old_vol)
 {
-    char cur_vol[SM_MAX_PATH];
-    char assign_needle[SM_MAX_PATH + 32];
+    char vol_colon[SM_MAX_PATH + 2];
+    if (sm_stristr(line, "; --- Added by StartupMerge for legacy volume compatibility ---") != NULL) {
+        return TRUE;
+    }
+    snprintf(vol_colon, sizeof(vol_colon), "%s:", old_vol);
+    if (sm_stristr(line, "Assign") != NULL && sm_stristr(line, "EXISTS") != NULL &&
+        (sm_stristr(line, vol_colon) != NULL || sm_stristr(line, old_vol) != NULL)) {
+        return TRUE;
+    }
+    if (sm_stristr(line, "Assign") != NULL && sm_stristr(line, "SYS:") != NULL &&
+        sm_stristr(line, vol_colon) != NULL) {
+        return TRUE;
+    }
+    if (sm_stristr(line, "if") != NULL && sm_stristr(line, "exists") != NULL &&
+        (sm_stristr(line, vol_colon) != NULL || sm_stristr(line, old_vol) != NULL)) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL update_file_legacy_assign(const char *path, const char *clean_vol,
+                                      BOOL insert_new, BOOL after_setpatch,
+                                      char *err_buf, int err_size)
+{
     FILE *fp;
     char line[LINE_BUF_SIZE];
-    char **existing_lines = NULL;
+    char **lines = NULL;
     int line_count = 0;
     int line_cap = 0;
+    char orig_path[SM_MAX_PATH];
+    char clean_vol_colon[SM_MAX_PATH + 2];
+    BOOL already_has_new = FALSE;
+    BOOL modified = FALSE;
+    BOOL need_insert;
+    int *to_delete = NULL;
+    int insert_idx = 0;
     int i;
-    BOOL already_present = FALSE;
+
+    snprintf(clean_vol_colon, sizeof(clean_vol_colon), "%s:", clean_vol);
+
+    if (!sm_file_exists(path)) {
+        if (after_setpatch) {
+            snprintf(err_buf, (size_t)err_size, "Cannot find %s.", path);
+            return FALSE;
+        }
+        if (!insert_new) {
+            return TRUE;
+        }
+        fp = fopen(path, "w");
+        if (!fp) {
+            snprintf(err_buf, (size_t)err_size, "Cannot create %s.", path);
+            return FALSE;
+        }
+        fprintf(fp, "; --- Added by StartupMerge for legacy volume compatibility ---\n"
+                    "Assign >NIL: EXISTS %s:\n"
+                    "If WARN\n"
+                    "   Assign %s: SYS:\n"
+                    "EndIf\n;\n",
+                    clean_vol, clean_vol);
+        fclose(fp);
+        return TRUE;
+    }
+
+    /* Preserve untouched new OS original if not already backed up */
+    snprintf(orig_path, sizeof(orig_path), "%s.33orig", path);
+    if (sm_file_exists(path) && !sm_file_exists(orig_path)) {
+        if (!sm_copy_file_verified(path, orig_path, NULL, err_buf, err_size)) {
+            return FALSE;
+        }
+    }
+
+    fp = fopen(path, "r");
+    if (!fp) {
+        snprintf(err_buf, (size_t)err_size, "Cannot read %s.", path);
+        return FALSE;
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (line_count >= line_cap) {
+            int new_cap = (line_cap == 0) ? 64 : line_cap * 2;
+            char **nl = (char **)realloc(lines, (size_t)new_cap * sizeof(char *));
+            if (!nl) {
+                fclose(fp);
+                goto oom;
+            }
+            lines = nl;
+            line_cap = new_cap;
+        }
+        lines[line_count] = sm_strdup(line);
+        if (!lines[line_count]) {
+            fclose(fp);
+            goto oom;
+        }
+        line_count++;
+    }
+    fclose(fp);
+
+    /* 1. Check if the clean new block is already present */
+    for (i = 0; i < line_count; i++) {
+        if (sm_stristr(lines[i], "Assign") != NULL &&
+            sm_stristr(lines[i], "EXISTS") != NULL &&
+            (sm_stristr(lines[i], clean_vol_colon) != NULL ||
+             sm_stristr(lines[i], clean_vol) != NULL)) {
+            already_has_new = TRUE;
+            break;
+        }
+    }
+
+    /* 2. Remove any old 'If NOT Exists <vol>:' block if present */
+    to_delete = (int *)calloc((size_t)line_count + 1, sizeof(int));
+    if (!to_delete) {
+        goto oom;
+    }
+
+    for (i = 0; i < line_count; i++) {
+        int start_del = -1;
+        int end_del = -1;
+        int if_idx = -1;
+
+        if (sm_stristr(lines[i], "; --- Added by StartupMerge for legacy volume compatibility ---") != NULL) {
+            int j = i + 1;
+            while (j < line_count && is_blank_or_comment(lines[j])) {
+                j++;
+            }
+            if (j < line_count &&
+                sm_stristr(lines[j], "if") != NULL &&
+                sm_stristr(lines[j], "exists") != NULL) {
+                start_del = i;
+                if_idx = j;
+            }
+        } else if (sm_stristr(lines[i], "if") != NULL &&
+                   sm_stristr(lines[i], "not") != NULL &&
+                   sm_stristr(lines[i], "exists") != NULL &&
+                   (sm_stristr(lines[i], clean_vol_colon) != NULL ||
+                    sm_stristr(lines[i], clean_vol) != NULL)) {
+            start_del = i;
+            if_idx = i;
+        }
+
+        if (if_idx >= 0) {
+            int k;
+            int assign_found = 0;
+            for (k = if_idx + 1; k < line_count && k <= if_idx + 6; k++) {
+                if (sm_stristr(lines[k], "Assign") != NULL &&
+                    (sm_stristr(lines[k], clean_vol_colon) != NULL ||
+                     sm_stristr(lines[k], clean_vol) != NULL) &&
+                    sm_stristr(lines[k], "SYS:") != NULL) {
+                    assign_found = 1;
+                }
+                if (sm_stristr(lines[k], "EndIf") != NULL) {
+                    if (assign_found ||
+                        sm_stristr(lines[if_idx], clean_vol_colon) != NULL ||
+                        sm_stristr(lines[if_idx], clean_vol) != NULL) {
+                        end_del = k;
+                        if (end_del + 1 < line_count) {
+                            const char *trim = skip_ws(lines[end_del + 1]);
+                            if (*trim == ';' && (trim[1] == '\0' || trim[1] == '\r' || trim[1] == '\n')) {
+                                end_del++;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (start_del >= 0 && end_del >= start_del) {
+            int d;
+            for (d = start_del; d <= end_del; d++) {
+                to_delete[d] = 1;
+            }
+            modified = TRUE;
+            i = end_del;
+        }
+    }
+
+    if (modified) {
+        int write_pos = 0;
+        for (i = 0; i < line_count; i++) {
+            if (to_delete[i]) {
+                free(lines[i]);
+            } else {
+                lines[write_pos++] = lines[i];
+            }
+        }
+        line_count = write_pos;
+    }
+    free(to_delete);
+    to_delete = NULL;
+
+    /* 3. Determine if we need to insert the new block */
+    need_insert = insert_new && !already_has_new;
+
+    if (!need_insert && !modified) {
+        for (i = 0; i < line_count; i++) {
+            free(lines[i]);
+        }
+        free(lines);
+        return TRUE;
+    }
+
+    /* 4. Find insertion point */
+    insert_idx = 0;
+    if (need_insert && after_setpatch) {
+        for (i = 0; i < line_count; i++) {
+            if (is_setpatch_line(lines[i])) {
+                insert_idx = i + 1;
+                break;
+            }
+        }
+    }
+
+    /* 5. Write out the updated file */
+    fp = fopen(path, "w");
+    if (!fp) {
+        snprintf(err_buf, (size_t)err_size, "Cannot write %s.", path);
+        goto fail_lines;
+    }
+
+    for (i = 0; i < line_count; i++) {
+        if (need_insert && i == insert_idx) {
+            fprintf(fp, "; --- Added by StartupMerge for legacy volume compatibility ---\n"
+                        "Assign >NIL: EXISTS %s:\n"
+                        "If WARN\n"
+                        "   Assign %s: SYS:\n"
+                        "EndIf\n",
+                        clean_vol, clean_vol);
+            if (!after_setpatch && line_count > 0) {
+                fprintf(fp, ";\n");
+            }
+        }
+        fputs(lines[i], fp);
+    }
+
+    if (need_insert && insert_idx >= line_count) {
+        fprintf(fp, "; --- Added by StartupMerge for legacy volume compatibility ---\n"
+                    "Assign >NIL: EXISTS %s:\n"
+                    "If WARN\n"
+                    "   Assign %s: SYS:\n"
+                    "EndIf\n",
+                    clean_vol, clean_vol);
+        if (!after_setpatch && line_count > 0) {
+            fprintf(fp, ";\n");
+        }
+    }
+
+    fclose(fp);
+
+    for (i = 0; i < line_count; i++) {
+        free(lines[i]);
+    }
+    free(lines);
+    return TRUE;
+
+oom:
+    snprintf(err_buf, (size_t)err_size, "Out of memory updating %s.", path);
+fail_lines:
+    if (to_delete) {
+        free(to_delete);
+    }
+    if (lines) {
+        for (i = 0; i < line_count; i++) {
+            free(lines[i]);
+        }
+        free(lines);
+    }
+    return FALSE;
+}
+
+BOOL ensure_legacy_volume_assign(const char *old_vol, char *err_buf, int err_size)
+{
+    char clean_vol[SM_MAX_PATH];
+    char cur_vol[SM_MAX_PATH];
+    char *colon;
+    BOOL insert_new = TRUE;
 
     if (!old_vol || !*old_vol) {
         return TRUE;
     }
 
-    if (sm_get_sys_volume_name(cur_vol, sizeof(cur_vol))) {
-        if (sm_stricmp(old_vol, cur_vol) == 0) {
-            return TRUE;
-        }
+    strncpy(clean_vol, old_vol, sizeof(clean_vol) - 1);
+    clean_vol[sizeof(clean_vol) - 1] = '\0';
+    colon = strchr(clean_vol, ':');
+    if (colon) {
+        *colon = '\0';
     }
-
-    snprintf(assign_needle, sizeof(assign_needle), "Assign %s: SYS:", old_vol);
-
-    if (sm_file_exists("S:User-Startup")) {
-        fp = fopen("S:User-Startup", "r");
-        if (fp) {
-            while (fgets(line, sizeof(line), fp) != NULL) {
-                if (sm_stristr(line, assign_needle) != NULL) {
-                    already_present = TRUE;
-                }
-                if (line_count >= line_cap) {
-                    int new_cap = (line_cap == 0) ? 64 : line_cap * 2;
-                    char **nl = (char **)realloc(existing_lines, (size_t)new_cap * sizeof(char *));
-                    if (!nl) {
-                        fclose(fp);
-                        goto oom;
-                    }
-                    existing_lines = nl;
-                    line_cap = new_cap;
-                }
-                existing_lines[line_count] = sm_strdup(line);
-                if (!existing_lines[line_count]) {
-                    fclose(fp);
-                    goto oom;
-                }
-                line_count++;
-            }
-            fclose(fp);
-        }
-    }
-
-    if (already_present) {
-        if (existing_lines) {
-            for (i = 0; i < line_count; i++) {
-                free(existing_lines[i]);
-            }
-            free(existing_lines);
-        }
+    if (!clean_vol[0]) {
         return TRUE;
     }
 
-    /* Backup untouched new OS original before modifying User-Startup */
-    if (sm_file_exists("S:User-Startup") && !sm_file_exists("S:User-Startup.33orig")) {
-        if (!sm_copy_file_verified("S:User-Startup",
-                                   "S:User-Startup.33orig",
-                                   NULL, err_buf, err_size)) {
-            goto fail;
+    if (sm_get_sys_volume_name(cur_vol, sizeof(cur_vol))) {
+        if (sm_stricmp(clean_vol, cur_vol) == 0) {
+            insert_new = FALSE;
         }
     }
 
-    fp = fopen("S:User-Startup", "w");
-    if (!fp) {
-        snprintf(err_buf, (size_t)err_size, "Cannot write S:User-Startup.");
-        goto fail;
-    }
-
-    fprintf(fp, "; --- Added by StartupMerge for legacy volume compatibility ---\n"
-                "If NOT Exists %s:\n"
-                "   Assign %s: SYS:\n"
-                "EndIf\n;\n",
-                old_vol, old_vol);
-
-    if (existing_lines) {
-        for (i = 0; i < line_count; i++) {
-            fputs(existing_lines[i], fp);
+    /* 1. S:Startup-Sequence (near top: after SetPatch or line 1) */
+    if (sm_file_exists("S:Startup-Sequence")) {
+        if (!update_file_legacy_assign("S:Startup-Sequence", clean_vol,
+                                       insert_new, TRUE,
+                                       err_buf, err_size)) {
+            return FALSE;
         }
     }
-    fclose(fp);
 
-    if (existing_lines) {
-        for (i = 0; i < line_count; i++) {
-            free(existing_lines[i]);
-        }
-        free(existing_lines);
+    /* 2. S:User-Startup (top: line 1) */
+    if (!update_file_legacy_assign("S:User-Startup", clean_vol,
+                                   insert_new, FALSE,
+                                   err_buf, err_size)) {
+        return FALSE;
     }
+
     return TRUE;
-
-oom:
-    snprintf(err_buf, (size_t)err_size, "Out of memory updating S:User-Startup.");
-fail:
-    if (existing_lines) {
-        for (i = 0; i < line_count; i++) {
-            free(existing_lines[i]);
-        }
-        free(existing_lines);
-    }
-    return FALSE;
 }
 
 BOOL sm_migrate_files(const SMDiffList *list, char *summary_buf, int summary_size,
@@ -1410,10 +1638,27 @@ static BOOL replace_volume_refs_in_file(const char *path, const char *old_vol,
     int line_count = 0;
     int line_cap = 0;
     int replacements = 0;
-    size_t old_len = strlen(old_vol);
+    char clean_vol[SM_MAX_PATH];
+    char *colon;
+    size_t old_len;
     int i;
 
     *out_replacements = 0;
+
+    if (!old_vol || !*old_vol) {
+        return TRUE;
+    }
+
+    strncpy(clean_vol, old_vol, sizeof(clean_vol) - 1);
+    clean_vol[sizeof(clean_vol) - 1] = '\0';
+    colon = strchr(clean_vol, ':');
+    if (colon) {
+        *colon = '\0';
+    }
+    if (!clean_vol[0]) {
+        return TRUE;
+    }
+    old_len = strlen(clean_vol);
 
     if (!sm_file_exists(path)) {
         return TRUE;
@@ -1427,22 +1672,28 @@ static BOOL replace_volume_refs_in_file(const char *path, const char *old_vol,
 
     while (fgets(line, sizeof(line), fp_in) != NULL) {
         char out_line[LINE_BUF_SIZE * 2];
-        const char *p = line;
-        size_t o = 0;
 
-        while (*p && o < sizeof(out_line) - 8) {
-            if (sm_strnicmp(p, old_vol, old_len) == 0 &&
-                p[old_len] == ':' &&
-                (p == line || is_vol_boundary_char(*(p - 1)))) {
-                memcpy(out_line + o, "SYS:", 4);
-                o += 4;
-                p += old_len + 1;
-                replacements++;
-            } else {
-                out_line[o++] = *p++;
+        if (is_legacy_compatibility_line(line, clean_vol)) {
+            strncpy(out_line, line, sizeof(out_line) - 1);
+            out_line[sizeof(out_line) - 1] = '\0';
+        } else {
+            const char *p = line;
+            size_t o = 0;
+
+            while (*p && o < sizeof(out_line) - 8) {
+                if (sm_strnicmp(p, clean_vol, old_len) == 0 &&
+                    p[old_len] == ':' &&
+                    (p == line || is_vol_boundary_char(*(p - 1)))) {
+                    memcpy(out_line + o, "SYS:", 4);
+                    o += 4;
+                    p += old_len + 1;
+                    replacements++;
+                } else {
+                    out_line[o++] = *p++;
+                }
             }
+            out_line[o] = '\0';
         }
-        out_line[o] = '\0';
 
         if (line_count >= line_cap) {
             int new_cap = (line_cap == 0) ? 128 : line_cap * 2;
@@ -1464,6 +1715,14 @@ static BOOL replace_volume_refs_in_file(const char *path, const char *old_vol,
     fclose(fp_in);
 
     if (replacements > 0) {
+        char orig_path[SM_MAX_PATH];
+        snprintf(orig_path, sizeof(orig_path), "%s.33orig", path);
+        if (sm_file_exists(path) && !sm_file_exists(orig_path)) {
+            if (!sm_copy_file_verified(path, orig_path, NULL, err_buf, err_size)) {
+                goto fail_lines;
+            }
+        }
+
         fp_out = fopen(path, "w");
         if (!fp_out) {
             snprintf(err_buf, (size_t)err_size, "Cannot write %s.", path);
@@ -1520,6 +1779,7 @@ BOOL sm_rename_sys_to_workbench(BOOL *out_already_wb,
         if (out_already_wb) {
             *out_already_wb = TRUE;
         }
+        ensure_legacy_volume_assign("Workbench", err_buf, err_size);
         snprintf(summary_buf, (size_t)summary_size,
                  "SYS: is already named 'Workbench'. No rename is needed.");
         return TRUE;
