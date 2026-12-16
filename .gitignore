@@ -1,0 +1,5 @@
+*.info
+*.lha
+*.o
+StartupMerge
+release/

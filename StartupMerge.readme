@@ -1,0 +1,83 @@
+Short:        Safe AmigaOS startup merge tool
+Author:       Paul R. Rezendes (Acill)
+Uploader:     info@acill.com
+Type:         util/boot
+Version:      1.1
+Architecture: m68k-amigaos >= 2.0.4
+Requires:     Kickstart 2.04+, MUI 3.8+, 68020+ CPU
+
+StartupMerge 1.1
+================
+StartupMerge is a native AmigaOS 68020+ MUI 3.8+ guided upgrade utility
+designed to safely preserve custom and BestClassicWB startup configurations
+across any AmigaOS update (e.g. 3.2.x -> 3.3, 3.3 -> 3.3.1).
+
+Features
+--------
+* Guided 4-Step Workflow:
+  - Automatic detection of existing previous OS backups on launch with clear
+    status instructions at every step.
+
+* Step 1 - Pre-Install Backup:
+  - Backs up S:Startup-Sequence, S:User-Startup, and S:Shell-Startup (if
+    present) into SYS:S_Backup/ (or a custom folder chosen via ASL
+    requester) with byte-count verification. Automatic fallback to
+    legacy SYS:S_323_Backup/ if present.
+
+* Step 2 - Smart Diff & Review List:
+  - Parses Startup-Sequence and User-Startup line-by-line while keeping
+    multi-line If/EndIf blocks together as atomic entries.
+  - Compares old vs. new scripts ignoring whitespace and pure comments.
+  - Multi-column MUI Listview showing [Include/Skip], Target File, Category
+    ([Assign], [Path], [Patch/Commodity], [Hardware/MMU], [If/EndIf Block],
+    [Command]), and Command Preview.
+  - Defaults custom assigns, paths, and user startup entries to [Include],
+    while defaulting potential core OS conflicts (SetPatch, LoadModule,
+    AddBuffers, BindDrivers) to [Skip] with a warning.
+  - Bottom read-only preview panel for inspecting full commands and blocks,
+    with "Toggle Include/Skip" and "Select All Safe" buttons.
+
+* Step 3 - Safe Migration:
+  - Preserves untouched copies of newly updated OS files as .33orig (if
+    not already backed up).
+  - Inserts selected Startup-Sequence entries cleanly before LoadWB and
+    appends selected User-Startup entries.
+
+* Step 4 - System Volume Rename:
+  - Detects and displays the current SYS: volume name via NameFromLock().
+  - Safely renames the boot partition to "Workbench" using Relabel(),
+    checking first that no other device is already named "Workbench:".
+  - Automatically replaces hardcoded "<OldVolumeName>:" references in
+    S:Startup-Sequence and S:User-Startup with "SYS:" before relabeling.
+  - Injects legacy volume assigns as needed to prevent volume requesters.
+
+Installation
+------------
+Copy both StartupMerge and StartupMerge.info into the same drawer and
+double-click the icon from Workbench. If launching from AmigaShell, set
+the stack first:
+  Stack 65536
+  StartupMerge
+
+Author
+------
+Paul R. Rezendes (Acill)
+Copyright (c) 2026 Paul R. Rezendes (Acill)
+
+History
+-------
+1.1 (16.12.2026)
+* Generalized for public release across any AmigaOS update (e.g. 3.2.x
+  -> 3.3, 3.3 -> 3.3.1).
+* Default backup directory changed to SYS:S_Backup/ with transparent
+  fallback to SYS:S_323_Backup/ if present.
+* Universal version-neutral UI terminology and status messaging.
+* Automatic original system volume name detection and persistence.
+* Pre-diff volume normalization (<OldVol>: -> SYS:) so custom lines match
+  cleanly and migrated lines reference SYS:.
+* Compatibility fallback assign injected into S:User-Startup (and during
+  SYS: -> Workbench relabel) ensuring legacy assigns exist for ENVARC: prefs
+  and WBStartup icon tooltypes without triggering requester popups.
+
+1.0 (15.12.2026)
+* Initial Aminet release.
